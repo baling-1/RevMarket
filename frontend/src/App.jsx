@@ -143,11 +143,12 @@ export default function App({privyEnabled = false, ready = false, authenticated 
   // Discover an existing Freighter connection without prompting for access.
   useEffect(() => {
     let cancelled = false;
+    const request = ++walletRequest.current;
     async function checkAutoConnect() {
       if (address || !hasWalletOptIn()) return;
       try {
         const existing = await getExistingWalletState();
-        if (!cancelled && existing.address) {
+        if (!cancelled && walletRequest.current === request && existing.address) {
           setAddress(existing.address);
           setObservedNetwork(existing.observed);
           setSwitchRequest(previous => reconcileSwitchRequestWithObservation(previous, existing.observed));
@@ -460,7 +461,9 @@ export default function App({privyEnabled = false, ready = false, authenticated 
   }, [transactionPreview?.id, transactionPreview?.status, address]);
 
   async function connectWallet() {
+    const request = ++walletRequest.current;
     const {address: wallet, observed} = await connectWithNetwork();
+    if (request !== walletRequest.current) return;
     setWalletOptIn(true);
     setWalletAccessError(null);
     setAddress(wallet);

@@ -264,6 +264,9 @@ test('App renders explicit denial recovery with user-driven retry and guards eve
   assert.match(app, /if \(error\?\.retryable \|\| error\?\.code === 'WALLET_ACCESS_DENIED'\)/);
   assert.match(app, /setWalletOptIn\(true\)/);
   assert.match(app, /if \(address \|\| !hasWalletOptIn\(\)\) return;/);
+  assert.match(app, /const request = \+\+walletRequest\.current;/);
+  assert.match(app, /walletRequest\.current === request && existing\.address/);
+  assert.match(app, /if \(request !== walletRequest\.current\) return;/);
   assert.equal((app.match(/assertWalletSubmissionAllowed\(\{address, walletAccessError\}\)/g) || []).length, 4);
   assert.doesNotMatch(app, /setInterval\([^)]*connectWallet/);
   assert.doesNotMatch(app, /useEffect\(\(\) => \{\s*connectWallet/);
