@@ -2,8 +2,11 @@ import {useEffect, useRef, useState} from 'react';
 import {Navigate, Route, Routes, useLocation, useNavigate} from 'react-router-dom';
 import {createClient, Networks, normalizeMarket, sc} from '../../shared/stellar.mjs';
 import {formatAmount} from '../../shared/amount.mjs';
-import {connect, checkWallet, signer, getExistingWalletState, connectWithNetwork, watchWallet, requestFreighterTestnetSwitch} from './lib/wallet.mjs';
+import {connect, checkWallet, signer, getExistingWalletState, connectWithNetwork, watchWallet, requestFreighterTestnetSwitch, hasWalletOptIn, setWalletOptIn} from './lib/wallet.mjs';
 import {classifyNetworkDetails, createIdleSwitchRequest, reconcileSwitchRequestWithObservation, buildNetworkGuidance} from './lib/wallet-network.mjs';
+import {assertWalletSubmissionAllowed, describeWalletAccessError} from './lib/wallet-access-recovery.mjs';
+import {isTourSeen} from './lib/tour-data.mjs';
+import {partitionDiscoveryMarkets} from '../../shared/lifecycle-moderation.mjs';
 import PhosphorIcon from './icons/PhosphorIcon.jsx';
 import {api, clearActivitySession, getCurrentSession, listModeratedListings, logoutActivity, reportActivity, uploadMarketImage} from './lib/backend.mjs';
 import {discoverWalletMarketIds, computeExtraMarketIds, hasOpenAmount, describeCoverage} from './lib/position-discovery.mjs';
@@ -73,6 +76,7 @@ export default function App({privyEnabled = false, ready = false, authenticated 
   const [positions, setPositions] = useState({});
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
+  const [walletAccessError, setWalletAccessError] = useState(null);
   const [search, setSearch] = useState('');
   const [showCreate, setShowCreate] = useState(false);
   const [escrow, setEscrow] = useState(null);
@@ -88,6 +92,7 @@ export default function App({privyEnabled = false, ready = false, authenticated 
   const routerNavigate = useNavigate();
   const actionLock = useRef(false);
   const previewSeq = useRef(0);
+  const walletRequest = useRef(0);
   const source = address || env.VITE_READ_ACCOUNT;
   const currentSource = useRef(source);
   currentSource.current = source;
@@ -139,7 +144,7 @@ export default function App({privyEnabled = false, ready = false, authenticated 
   useEffect(() => {
     let cancelled = false;
     async function checkAutoConnect() {
-      if (address) return;
+      if (address || !hasWalletOptIn()) return;
       try {
         const existing = await getExistingWalletState();
         if (!cancelled && existing.address) {
@@ -149,7 +154,7 @@ export default function App({privyEnabled = false, ready = false, authenticated 
         }
       } catch {}
     }
-    restoreWallet().catch(() => {});
+    checkAutoConnect();
     return () => { cancelled = true; };
   }, [address]);
 
@@ -250,6 +255,9 @@ export default function App({privyEnabled = false, ready = false, authenticated 
       await action();
     } catch (error) {
       setMessage(error.message || 'The action could not be completed.');
+      if (error?.retryable || error?.code === 'WALLET_ACCESS_DENIED') {
+        setWalletAccessError(describeWalletAccessError(error));
+      }
       onError?.(error);
     } finally {
       actionLock.current = false;
@@ -278,7 +286,7 @@ export default function App({privyEnabled = false, ready = false, authenticated 
 
   async function send(method, args, marketId = null) {
     if (!client) throw new Error('On-chain actions are unavailable in preview mode.');
-    if (!address) throw new Error('Connect Freighter first');
+    assertWalletSubmissionAllowed({address, walletAccessError});
     if (!walletWritable) throw new Error(networkGuidance.writeBlockedReason);
     await checkWallet(address);
     setMessage('Review the transaction in Freighter; awaiting confirmation…');
@@ -322,8 +330,10 @@ export default function App({privyEnabled = false, ready = false, authenticated 
       setMessage('On-chain actions are unavailable in preview mode.');
       return;
     }
-    if (!address) {
-      setMessage('Connect Freighter first');
+    try {
+      assertWalletSubmissionAllowed({address, walletAccessError});
+    } catch (error) {
+      setMessage(error.message);
       return;
     }
     const liveRequest = liveRequestFor(request);
@@ -371,7 +381,7 @@ export default function App({privyEnabled = false, ready = false, authenticated 
     runAction(async () => {
       if (previewSeq.current !== active.id) throw new Error('This preview is no longer current. Close it and start again.');
       if (!client) throw new Error('On-chain actions are unavailable in preview mode.');
-      if (!address) throw new Error('Connect Freighter first');
+      assertWalletSubmissionAllowed({address, walletAccessError});
       try {
         await checkWallet(address);
       } catch (error) {
@@ -451,6 +461,8 @@ export default function App({privyEnabled = false, ready = false, authenticated 
 
   async function connectWallet() {
     const {address: wallet, observed} = await connectWithNetwork();
+    setWalletOptIn(true);
+    setWalletAccessError(null);
     setAddress(wallet);
     setObservedNetwork(observed);
     setSwitchRequest(previous => reconcileSwitchRequestWithObservation(previous, observed));
@@ -477,6 +489,7 @@ export default function App({privyEnabled = false, ready = false, authenticated 
   async function disconnectWallet() {
     ++walletRequest.current;
     setWalletOptIn(false);
+    setWalletAccessError(null);
     setAddress('');
     setPositions({});
     setObservedNetwork(classifyNetworkDetails(null));
@@ -503,7 +516,7 @@ export default function App({privyEnabled = false, ready = false, authenticated 
 
   async function createMarket({kind, category, question, asset, target, closes, description, imageFile}) {
     const prepared = prepareLegacyCreate({kind, category, question, asset, target, closes, description, hasArtwork: Boolean(imageFile)}, {now: Math.floor(Date.now() / 1000)});
-    if (!address) throw new Error('Connect Freighter first');
+    assertWalletSubmissionAllowed({address, walletAccessError});
     if (!walletWritable) throw new Error(networkGuidance.writeBlockedReason);
 
     let imageCid = '';
@@ -615,7 +628,30 @@ export default function App({privyEnabled = false, ready = false, authenticated 
     <div className={`workspace${sidebarCollapsed ? ' is-sidebar-collapsed' : ''}`}>
       <Sidebar activePage={activePage} counts={counts} collapsed={sidebarCollapsed} address={address} onNavigate={navigate} canReviewQueue={Boolean(activitySession?.canReviewQueue)} onTour={() => setTourOpen(true)} />
       <main className="main-content">
-        {authenticated && !address && !promptDismissed && (
+        {walletAccessError && (
+          <section
+            className="wallet-prompt-banner wallet-recovery-banner"
+            role="alert"
+            aria-labelledby="wallet-recovery-title"
+          >
+            <div className="wallet-prompt-content">
+              <div className="wallet-prompt-icon"><PhosphorIcon name="wallet" size={20} /></div>
+              <div className="wallet-prompt-text">
+                <h2 id="wallet-recovery-title">{walletAccessError.title}</h2>
+                <p>{walletAccessError.message}</p>
+                <ul className="wallet-recovery-steps">
+                  {walletAccessError.steps.map(step => <li key={step}>{step}</li>)}
+                </ul>
+                <p>Public pages remain available in read-only mode. Wallet-dependent actions stay blocked until you grant access.</p>
+              </div>
+            </div>
+            <div className="wallet-prompt-actions">
+              <button className="button button-primary" disabled={busy} onClick={() => runAction(connectWallet)}>{walletAccessError.retryLabel}</button>
+              <button className="button button-quiet" onClick={() => {setWalletAccessError(null); setPromptDismissed(true); setMessage('Freighter access notice dismissed. Public browsing continues in read-only mode.');}}>Continue browsing</button>
+            </div>
+          </section>
+        )}
+        {authenticated && !address && !promptDismissed && !walletAccessError && (
           <div
             className="wallet-prompt-banner"
             role="region"

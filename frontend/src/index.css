@@ -4048,6 +4048,25 @@ a {
   flex-shrink: 0;
 }
 
+.wallet-recovery-banner {
+  align-items: flex-start;
+  background: rgba(239, 68, 68, 0.08);
+  border-color: rgba(239, 68, 68, 0.35);
+}
+
+.wallet-recovery-banner .wallet-prompt-icon {
+  background: rgba(239, 68, 68, 0.15);
+  color: #fca5a5;
+}
+
+.wallet-recovery-steps {
+  margin: 8px 0;
+  padding-left: 18px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
 /* Market Category & Volume Row */
 .market-category-row {
   display: flex !important;
